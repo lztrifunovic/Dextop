@@ -1,0 +1,170 @@
+name: PR 110 upstream baseline comparison
+on:
+  push:
+    branches: ['validation/pr110-baseline']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pr110-upstream-baseline
+  cancel-in-progress: true
+env:
+  BASE_SHA: cd2af6fc1c5be8c3ad4bf897cc8fd2484ad75e3d
+jobs:
+  baseline:
+    if: github.repository == 'lztrifunovic/Dextop'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavor: github
+            gradle: Github
+          - flavor: play
+            gradle: Play
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: cd2af6fc1c5be8c3ad4bf897cc8fd2484ad75e3d
+          persist-credentials: false
+      - name: Verify exact upstream baseline
+        run: test "$(git rev-parse HEAD)" = "$BASE_SHA"
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: 3.47.7
+          cache: false
+      - name: Install dependencies
+        id: deps
+        run: flutter pub get
+      - name: Baseline full Android unit tests
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        working-directory: android
+        env:
+          FLAVOR: ${{ matrix.gradle }}
+        run: ./gradlew --max-workers=2 ":app:test${FLAVOR}DebugUnitTest"
+      - name: Preserve full unit test results
+        if: ${{ !cancelled() }}
+        env:
+          OUT: ${{ runner.temp }}/baseline-reports-${{ matrix.flavor }}
+        run: |
+          mkdir -p "$OUT/full"
+          if [ -d build/app/test-results ]; then cp -a build/app/test-results "$OUT/full/"; fi
+          if [ -d build/app/reports/tests ]; then cp -a build/app/reports/tests "$OUT/full/"; fi
+      - name: Baseline Android lint
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        working-directory: android
+        env:
+          FLAVOR: ${{ matrix.gradle }}
+        run: ./gradlew --max-workers=2 ":app:lint${FLAVOR}Debug"
+      - name: Preserve lint results
+        if: ${{ !cancelled() }}
+        env:
+          OUT: ${{ runner.temp }}/baseline-reports-${{ matrix.flavor }}
+        run: |
+          mkdir -p "$OUT/lint"
+          find build/app/reports -maxdepth 1 -name 'lint-results*' -exec cp -a {} "$OUT/lint/" \; 2>/dev/null || true
+      - name: Isolated upstream LinuxProotRunTest timeout reproduction
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        working-directory: android
+        env:
+          FLAVOR: ${{ matrix.gradle }}
+        run: ./gradlew --max-workers=2 ":app:test${FLAVOR}DebugUnitTest" --tests '*LinuxProotRunTest.timeoutIncludesABlockedStdinWrite'
+      - name: Preserve targeted timeout test results
+        if: ${{ !cancelled() }}
+        env:
+          OUT: ${{ runner.temp }}/baseline-reports-${{ matrix.flavor }}
+        run: |
+          mkdir -p "$OUT/targeted"
+          if [ -d build/app/test-results ]; then cp -a build/app/test-results "$OUT/targeted/"; fi
+      - name: Upload baseline reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr110-baseline-${{ matrix.flavor }}
+          path: ${{ runner.temp }}/baseline-reports-${{ matrix.flavor }}
+          retention-days: 5
+          if-no-files-found: warn
+
+  compare:
+    if: ${{ always() && !cancelled() && github.repository == 'lztrifunovic/Dextop' }}
+    needs: baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download upstream baseline reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: pr110-baseline-*
+          path: baseline
+      - name: Download exact PR reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52990138440
+          pattern: pr110-exact-*
+          path: exact
+      - name: Compare failures and lint findings without line-number noise
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import collections,xml.etree.ElementTree as ET
+          changed={'AndroidAutoMirrorActivity.kt','DiagnosticReport.kt','MainActivity.kt','MirrorService.kt','PhoneRotationController.kt','PhoneRotationPolicy.kt','SessionJournal.kt'}
+          def unit(root):
+              files=list(root.rglob('TEST-*.xml'))
+              if not files: raise AssertionError(f'no unit test reports: {root}')
+              suites=[ET.parse(x).getroot() for x in files]
+              failed=[]
+              for suite in suites:
+                  for case in suite.findall('.//testcase'):
+                      if case.find('failure') is not None or case.find('error') is not None:
+                          failed.append((case.attrib.get('classname'),case.attrib.get('name')))
+              return sum(int(s.attrib.get('tests',0)) for s in suites),sorted(set(failed))
+          def lint(root):
+              reports=list(root.rglob('lint-results*.xml'))
+              if not reports: raise AssertionError(f'no lint XML: {root}')
+              result=collections.Counter()
+              for report in reports:
+                  for issue in ET.parse(report).getroot().findall('issue'):
+                      loc=issue.find('location')
+                      file=loc.attrib.get('file','') if loc is not None else ''
+                      path=file.replace('\\','/')
+                      if '/android/' in path: path='android/'+path.split('/android/',1)[1]
+                      elif path.startswith('src/'): path='android/app/'+path
+                      result[(issue.attrib.get('severity'),issue.attrib.get('id'),path,issue.attrib.get('message'))]+=1
+              return result
+          regressions=[]
+          for flavor in ('github','play'):
+              b=Path('baseline')/f'pr110-baseline-{flavor}'
+              e=Path('exact')/f'pr110-exact-{flavor}'
+              bt,bf=unit(b/'full')
+              et,ef=unit(e)
+              tt,tf=unit(b/'targeted')
+              print(f'{flavor}: BASE full tests={bt}, failures={bf}')
+              print(f'{flavor}: PR full tests={et}, failures={ef}')
+              print(f'{flavor}: BASE isolated timeout test={tt}, failures={tf}')
+              new_tests=set(ef)-set(bf)
+              print(f'{flavor}: failure names not seen in this baseline run={sorted(new_tests)}')
+              bl,el=lint(b/'lint'),lint(e)
+              new=el-bl
+              print(f'{flavor}: BASE lint counts={dict(collections.Counter(k[0] for k,v in bl.items() for _ in range(v)))}')
+              print(f'{flavor}: PR lint counts={dict(collections.Counter(k[0] for k,v in el.items() for _ in range(v)))}')
+              print(f'{flavor}: new lint entries={sum(new.values())}')
+              for k,v in sorted(new.items(),key=lambda kv:str(kv[0])):
+                  print('NEW',v,k)
+                  if k[0] in ('Error','Fatal') and Path(k[2]).name in changed: regressions.append((flavor,k))
+              print(f'{flavor}: all lint errors in PR changed files:')
+              for k,v in sorted(el.items(),key=lambda kv:str(kv[0])):
+                  if k[0] in ('Error','Fatal') and Path(k[2]).name in changed:
+                      print('CHANGED_FILE',v,k,'baseline_count=',bl.get(k,0))
+              if new_tests: print('Unit failures need attribution (unchanged file and timing-sensitive behavior may be flaky).')
+          print('New lint error entries in PR changed paths:',len(regressions))
+          if regressions:
+              raise SystemExit('New lint errors found in PR changed files')
+          PY
