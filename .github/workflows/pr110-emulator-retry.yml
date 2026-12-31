@@ -56,6 +56,8 @@ jobs:
           timeout 240 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done'
           adb shell input keyevent 82
           adb install -r "$TEST_APK"
+          adb shell pm list packages | grep -F moe.n4tsu.dextop
+          adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p moe.n4tsu.dextop || true
       - name: Phone, tablet, inner-like and cover-like launch/layout smoke
         shell: bash
         run: |
@@ -67,7 +69,7 @@ jobs:
             adb shell wm density "$density"
             adb shell am force-stop moe.n4tsu.dextop
             adb logcat -c
-            adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p moe.n4tsu.dextop | tee "smoke/$label-launch.txt"
+            adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n moe.n4tsu.dextop/moe.n4tsu.dextop.DextopLauncherActivity | tee "smoke/$label-launch.txt"
             sleep 5
             adb shell pidof moe.n4tsu.dextop | tee "smoke/$label-pid.txt"
             test -s "smoke/$label-pid.txt"
