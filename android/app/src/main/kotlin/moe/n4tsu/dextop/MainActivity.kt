@@ -1202,7 +1202,9 @@ open class MainActivity : FlutterActivity() {
                 .onFailure { Log.e(logTag, "discard recovery topology restoration failed", it) }
             journal.restoreSystemSettings()
             restoreOrientation()
-            PhoneRotationController.restoreRecorded(this, PrivilegedAccess(logTag), journal)
+            check(PhoneRotationController.restoreRecorded(this, PrivilegedAccess(logTag), journal)) {
+                "Open the original phone display to restore its rotation"
+            }
             // Recovery restores Dextop-owned display and system settings only.
             // Accessibility is a user-managed permission; removing this app
             // from ENABLED_ACCESSIBILITY_SERVICES is especially disruptive on
@@ -1284,7 +1286,9 @@ open class MainActivity : FlutterActivity() {
                 .onFailure { Log.e(logTag, "repair topology restoration failed", it) }
             journal.restoreSystemSettings()
             restoreOrientation()
-            PhoneRotationController.restoreRecorded(this, PrivilegedAccess(logTag), journal)
+            check(PhoneRotationController.restoreRecorded(this, PrivilegedAccess(logTag), journal)) {
+                "Open the original phone display to restore its rotation"
+            }
             // Keep the user's AccessibilityService selection intact. Restore
             // permission must not turn off Dextop on builds that require the
             // user to enable Accessibility manually.

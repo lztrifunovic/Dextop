@@ -24,15 +24,13 @@ class PhoneRotationPolicyTest {
             PhoneRotationPolicy.Write("system", "user_rotation", "2")),
             writes(snapshot(mode = "1", angle = "2")))
     }
-    @Test fun foldedStopRestoresRawAngleWithoutRemappingToCoverNaturalMode() {
-        assertEquals(writes(snapshot()), writes(snapshot(), cover))
+    @Test fun foldedStopDoesNotWriteInnerRotationAgainstCover() {
+        assertTrue(writes(snapshot(), cover).isEmpty())
     }
     @Test fun foldWithPostureMapDoesNotOverwriteCoverLockSwitch() {
         val before = "0:2:1:0:2:1"
         val after = "0:2:1:0:2:2"
-        assertEquals(listOf(PhoneRotationPolicy.Write("secure", PhoneRotationPolicy.POSTURE_LOCK, before),
-            PhoneRotationPolicy.Write("system", "user_rotation", "1")),
-            writes(snapshot(posture = before), cover, mode = "1", posture = after))
+        assertTrue(writes(snapshot(posture = before), cover, mode = "1", posture = after).isEmpty())
     }
     @Test fun samePanelMapIsRestoredBeforeModeRecheck() {
         val before = "0:2:1:0:2:1"
@@ -68,5 +66,40 @@ class PhoneRotationPolicyTest {
     @Test fun recoveryRepeatDoesNotRewriteAlreadyRestoredValues() {
         val original = snapshot(posture = "0:2:2:1")
         assertTrue(writes(original, cover, mode = "1", angle = "1", posture = "0:2:2:1").isEmpty())
+    }
+    private fun returned(
+        panel: String? = inner, interactive: Boolean = true, folded: Boolean = false,
+        now: Long = 500, deadline: Long = 600000, otherSession: Boolean = false,
+        mode: String? = "0", angle: String? = "0", forced: String? = "0"
+    ) = PhoneRotationPolicy.onPanelReturn(snapshot(), panel, interactive, folded, now, deadline,
+        otherSession, mode, angle, forced)
+
+    @Test fun rotatedModeDimensionsAreSamePhysicalPanel() {
+        assertTrue(PhoneRotationPolicy.samePhysicalPanel(inner, "1848x2448"))
+        assertTrue(PhoneRotationPolicy.samePhysicalPanel(inner, "1224x924"))
+        assertFalse(PhoneRotationPolicy.samePhysicalPanel(inner, cover))
+    }
+    @Test fun foldedStaleInnerPanelDoesNotTriggerRestore() {
+        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(folded = true))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(interactive = false))
+    }
+    @Test fun coverAndMissingPanelWaitUntilOriginalReturns() {
+        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(panel = cover))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(panel = null))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.RESTORE, returned())
+    }
+    @Test fun delayedReopenBeforeDeadlineRestores() {
+        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(panel = cover, now = 60000))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.RESTORE, returned(now = 599000))
+    }
+    @Test fun lateReopenOrNewSessionCancelsOldRestore() {
+        assertEquals(PhoneRotationPolicy.ReturnDecision.CANCEL, returned(now = 600000))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.CANCEL, returned(otherSession = true))
+    }
+    @Test fun changedUserOrientationIsNotOverwritten() {
+        assertEquals(PhoneRotationPolicy.ReturnDecision.CANCEL, returned(angle = "3"))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.CANCEL, returned(mode = "1"))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.CANCEL, returned(forced = null))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.RESTORE, returned(angle = "1"))
     }
 }

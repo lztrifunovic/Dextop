@@ -1179,6 +1179,11 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
      * before that removal has completed races WindowManager/SystemUI.
      */
     private var stopCleanupGeneration = 0L
+    private var foldStopRequiresRotationReturn = false
+    private var deferredRotationGeneration = 0L
+    private var deferredRotationCheckScheduled = false
+    private var deferredRotationCandidateSince = 0L
+    private var deferredRotationApplied = false
     private var menuScrim: View? = null
     private var demoMode = false
     private var demoInfoView: TextView? = null
@@ -1915,6 +1920,9 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         }
 
         override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY && !active && !stopping) {
+                scheduleDeferredRotationRecovery()
+            }
             // Preserve the edge walk before refreshing a changed source display.
             refreshFoldingApiState("display_changed", force = true)
             if (checkFoldClose("display changed") == FoldClosePolicy.Decision.STOP) return
@@ -2082,7 +2090,10 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
     private var unlockResumeScheduled = false
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (!active) return
+            if (!active) {
+                scheduleDeferredRotationRecovery()
+                return
+            }
             Log.i(
                 logTag,
                 "screen lifecycle broadcast action=${intent?.action} " +
@@ -2092,11 +2103,12 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
             // phone's own desktop: on an Auto-only session it removed the car display and, after
             // unlock, recreated the session as a phone desktop that opened on the phone.
             if (autoOnlySession) return
-            if (checkFoldClose("screen lifecycle") == FoldClosePolicy.Decision.STOP) return
+            val foldDecision = checkFoldClose("screen lifecycle")
+            if (foldDecision == FoldClosePolicy.Decision.STOP) return
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> if (externalOutput?.mode == "external") {
                     OperationLog.i(this@MirrorService, "ExternalOutput", "phone screen off; the external desktop stays")
-                } else suspendForLockScreen()
+                } else suspendForLockScreen(waitForRotationReturn = foldDecision == FoldClosePolicy.Decision.WAIT)
                 Intent.ACTION_SCREEN_ON -> waitForConfirmedUnlock(screenLifecycleGeneration)
                 Intent.ACTION_USER_PRESENT -> resumeAfterUnlock("user_present")
             }
@@ -2226,12 +2238,15 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
             screenReceiverRegistered = true
         }
         Log.i(logTag, "accessibility connected")
+        if (phoneRotationController.hasDeferredRotation() && pending == null && !pendingDemo) {
+            scheduleDeferredRotationRecovery()
+        }
         if (pendingDemo) {
             showDemoWindow()
         } else pending?.let { start(it) } ?: run {
             // Restore only settings owned by an interrupted Dextop transaction.
             // Never delete an arbitrary overlay configured by the user or another app.
-            if (sessionJournal.snapshot()["transactionOpen"] == true) {
+            if (sessionJournal.snapshot()["transactionOpen"] == true && !phoneRotationController.hasDeferredRotation()) {
                 runCatching { DisplayEnvironmentSettings(this).restoreTopology() }
                     .onFailure { Log.e(logTag, "interrupted topology restoration failed", it) }
                 runCatching {
@@ -2809,6 +2824,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (!active && !stopping) scheduleDeferredRotationRecovery()
         refreshMenuGeometryAfterDisplayChange()
         if (checkFoldClose("configuration change") == FoldClosePolicy.Decision.STOP) return
         if (!active || suspendedForLockScreen) return
@@ -2967,6 +2983,12 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
             Log.w(logTag, "Ignoring session start on an obsolete accessibility service")
             return
         }
+        deferredRotationGeneration += 1
+        deferredRotationCheckScheduled = false
+        deferredRotationCandidateSince = 0L
+        deferredRotationApplied = false
+        phoneRotationController.cancelDeferredRotation()
+        foldStopRequiresRotationReturn = false
         // Do not let the delayed detach from "temporarily return to Android"
         // tear down a session that has already been resumed.
         pauseDisableSelfRunnable?.let(pauseLifecycleHandler::removeCallbacks)
@@ -11695,6 +11717,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         )
         if (decision == FoldClosePolicy.Decision.STOP) {
             OperationLog.i(this, "FoldState", "fully folded; stopping desktop reason=$reason")
+            foldStopRequiresRotationReturn = true
             stop()
         } else if (decision == FoldClosePolicy.Decision.WAIT && !foldCloseCheckScheduled) {
             foldCloseCheckScheduled = true
@@ -11732,7 +11755,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         }
     }
 
-    private fun suspendForLockScreen() {
+    private fun suspendForLockScreen(waitForRotationReturn: Boolean = false) {
         if (suspendedForLockScreen) {
             screenLifecycleGeneration += 1
             keyguardLockObservedSinceScreenOff = false
@@ -11760,7 +11783,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         removeWindow()
         targetDisplayId = -1
         MainActivity.restoreOrientation()
-        releasePhoneRotation()
+        releasePhoneRotation(waitForReturn = waitForRotationReturn)
         Log.i(
             logTag,
             "session suspended; all display and overlay windows removed " +
@@ -14290,12 +14313,73 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         }
     }
 
-    private fun releasePhoneRotation(clearSnapshot: Boolean = false): Boolean {
+    private enum class RotationRelease { RESTORED, DEFERRED, FAILED }
+
+    private fun releasePhoneRotation(clearSnapshot: Boolean = false, waitForReturn: Boolean = false): RotationRelease {
         lastForcedPhonePortrait = null
         lastForcedPhoneHalfTurn = null
         return runCatching {
-            phoneRotationController.restore(clearSnapshot)
-        }.onFailure { Log.e(logTag, "phone rotation unlock failed", it) }.isSuccess
+            if (phoneRotationController.restore(clearSnapshot, waitForReturn)) {
+                RotationRelease.RESTORED
+            } else RotationRelease.DEFERRED
+        }.onFailure {
+            OperationLog.e(this, "PhoneRotation", "phone rotation restoration failed", it)
+            Log.e(logTag, "phone rotation unlock failed", it)
+        }.getOrDefault(RotationRelease.FAILED)
+    }
+
+    private fun scheduleDeferredRotationRecovery() {
+        if (!phoneRotationController.hasDeferredRotation() || deferredRotationCheckScheduled ||
+            active || stopping || serviceDestroyed || instance !== this
+        ) return
+        deferredRotationCheckScheduled = true
+        val generation = deferredRotationGeneration
+        Handler(mainLooper).postDelayed({
+            if (generation != deferredRotationGeneration || serviceDestroyed || instance !== this) return@postDelayed
+            deferredRotationCheckScheduled = false
+            val interactive = getSystemService(PowerManager::class.java).isInteractive
+            val folded = hingeAngle?.let { it <= 12f && latestPhysicalHingeAt?.let { at ->
+                SystemClock.elapsedRealtime() - at in 0L..2_000L
+            } == true } == true
+            val otherSession = active || stopping || pending != null ||
+                AndroidAutoMirrorActivity.isAutoSessionActive() || coverDisplayController.state().desktopActive
+            val decision = runCatching {
+                phoneRotationController.deferredDecision(interactive, folded, otherSession)
+            }.onFailure { Log.e(logTag, "deferred rotation decision failed", it) }.getOrNull() ?: return@postDelayed
+            when (decision) {
+                PhoneRotationPolicy.ReturnDecision.CANCEL -> {
+                    deferredRotationCandidateSince = 0L
+                    runCatching { phoneRotationController.cancelDeferredRotation() }
+                        .onFailure { Log.e(logTag, "deferred rotation cancellation failed", it) }
+                    Log.i(logTag, "deferred rotation expired or no longer owned by Dextop")
+                }
+                PhoneRotationPolicy.ReturnDecision.WAIT -> {
+                    deferredRotationCandidateSince = 0L
+                    // Wait for a display/configuration or unlock event. No
+                    // polling loop while the cover screen is in ordinary use.
+                    deferredRotationApplied = false
+                }
+                PhoneRotationPolicy.ReturnDecision.RESTORE -> {
+                    val now = SystemClock.elapsedRealtime()
+                    if (deferredRotationCandidateSince == 0L) {
+                        deferredRotationCandidateSince = now
+                        scheduleDeferredRotationRecovery()
+                    } else if (now - deferredRotationCandidateSince >= 300L) {
+                        val result = runCatching { phoneRotationController.restoreDeferredRotation(clear = deferredRotationApplied) }
+                            .onFailure { Log.e(logTag, "deferred rotation restore failed", it) }
+                            .getOrDefault(false)
+                        if (result && !deferredRotationApplied) {
+                            deferredRotationApplied = true
+                            deferredRotationCandidateSince = now
+                            scheduleDeferredRotationRecovery()
+                        } else {
+                            deferredRotationApplied = false
+                            deferredRotationCandidateSince = 0L
+                        }
+                    } else scheduleDeferredRotationRecovery()
+                }
+            }
+        }, 350L)
     }
 
     private fun stop() {
@@ -14449,7 +14533,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         // the final rotation preferences. Retain the snapshot until a second
         // pass, so a delayed settings observer cannot silently undo cleanup.
         if (!autoOnlySession) {
-            releasePhoneRotation()
+            releasePhoneRotation(waitForReturn = foldStopRequiresRotationReturn)
             Handler(mainLooper).postDelayed({
                 finalizeStoppedRotation(wasActive, generation, settingsRestored)
             }, 300)
@@ -14460,11 +14544,20 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
 
     private fun finalizeStoppedRotation(wasActive: Boolean, generation: Long, settingsRestored: Boolean) {
         if (generation != stopCleanupGeneration) return
-        val rotationRestored = autoOnlySession || releasePhoneRotation(clearSnapshot = true)
+        val rotationRelease = if (autoOnlySession) RotationRelease.RESTORED
+            else releasePhoneRotation(clearSnapshot = true, waitForReturn = foldStopRequiresRotationReturn)
         val autoSessionActive = AndroidAutoMirrorActivity.isAutoSessionActive()
         val coverSessionActive = coverDisplayController.state().desktopActive
-        val restored = settingsRestored && rotationRestored &&
-                (autoSessionActive || coverSessionActive || sessionJournal.clear())
+        val rotationDeferred = rotationRelease == RotationRelease.DEFERRED &&
+            !autoSessionActive && !coverSessionActive && settingsRestored && runCatching {
+                phoneRotationController.deferRotation()
+                sessionJournal.completeDesktopWithDeferredRotation()
+            }.onFailure { Log.e(logTag, "unable to defer phone rotation recovery", it) }.isSuccess
+        val restored = settingsRestored && (
+            rotationDeferred ||
+                (rotationRelease == RotationRelease.RESTORED &&
+                    (autoSessionActive || coverSessionActive || sessionJournal.clear()))
+            )
         if (restored) {
             getSharedPreferences("dextop_cleanup_state", MODE_PRIVATE).edit()
                 .putBoolean("cleanup_pending", false)
@@ -14477,6 +14570,15 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         // All display and system restoration is complete at this point. Clear
         // the latch before returning so a new start can reuse this service.
         stopping = false
+        foldStopRequiresRotationReturn = false
+        if (rotationDeferred) {
+            scheduleDeferredRotationRecovery()
+            val expiryGeneration = deferredRotationGeneration
+            val delay = (phoneRotationController.deferredDeadline() - System.currentTimeMillis()).coerceAtLeast(0L)
+            Handler(mainLooper).postDelayed({
+                if (expiryGeneration == deferredRotationGeneration) scheduleDeferredRotationRecovery()
+            }, delay)
+        }
         finishCarPan()
         autoOnlySession = false
         AutoSplitPlacement.clear()

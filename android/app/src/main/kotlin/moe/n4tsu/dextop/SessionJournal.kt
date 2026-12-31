@@ -113,6 +113,30 @@ internal class SessionJournal(private val context: Context) {
         )
     }
 
+    fun rememberForcedPhoneRotation(angle: Int) {
+        preferences.edit().putString("phone_rotation_forced", angle.toString()).commit()
+    }
+
+    fun forcedPhoneRotation(): String? = preferences.getString("phone_rotation_forced", null)
+
+    fun deferPhoneRotation(deadline: Long) {
+        check(preferences.edit().putLong("phone_rotation_return_deadline", deadline).commit()) {
+            "Unable to persist deferred phone rotation"
+        }
+    }
+
+    fun deferredPhoneRotationDeadline(): Long =
+        preferences.getLong("phone_rotation_return_deadline", 0L)
+
+    // Desktop teardown is complete. Keep only the bounded rotation recovery,
+    // not a recoverable desktop workspace which might restart on unlock.
+    fun completeDesktopWithDeferredRotation() {
+        check(deferredPhoneRotationDeadline() > 0 && phoneRotationState() != null)
+        val editor = preferences.edit()
+        preferences.all.keys.filterNot { it.startsWith("phone_rotation_") }.forEach { editor.remove(it) }
+        check(editor.putString("phase", "idle").commit())
+    }
+
     fun completePhoneRotation() {
         val editor = preferences.edit()
         preferences.all.keys.filter { it.startsWith("phone_rotation_") }.forEach { editor.remove(it) }

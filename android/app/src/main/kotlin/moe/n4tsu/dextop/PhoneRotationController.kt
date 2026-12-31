@@ -17,6 +17,8 @@ internal class PhoneRotationController(
         if (state == null) {
             state = sessionJournal.phoneRotationState() ?: readState().also {
                 sessionJournal.rememberPhoneRotation(it)
+                OperationLog.i(context, "PhoneRotation", "captured panel=${it.sourcePanel} " +
+                    "mode=${it.accelerometer} angle=${it.userRotation} posture=${it.postureLock}")
             }
         }
     }
@@ -24,16 +26,86 @@ internal class PhoneRotationController(
     fun force(portrait: Boolean, halfTurn: Boolean = false) {
         capture()
         val baseRotation = rotationFor(portrait)
-        setFrozen(if (halfTurn) (baseRotation + 2) % 4 else baseRotation)
+        val requested = if (halfTurn) (baseRotation + 2) % 4 else baseRotation
+        setFrozen(requested)
+        val original = state
+        if (original != null && !PhoneRotationPolicy.mustWaitForPanel(original, panel())) {
+            sessionJournal.rememberForcedPhoneRotation(requested)
+            OperationLog.i(context, "PhoneRotation", "forced requested=$requested panel=${panel()} " +
+                "storedAngle=${runCatching { readSetting("system", Settings.System.USER_ROTATION) }.getOrNull()}")
+        }
     }
 
-    fun restore(clear: Boolean = false) {
-        val original = state ?: sessionJournal.phoneRotationState() ?: return
-        restoreState(original)
-        if (clear) {
-            sessionJournal.completePhoneRotation()
-            state = null
+    fun restore(clear: Boolean = false, waitForReturn: Boolean = false): Boolean {
+        val original = state ?: sessionJournal.phoneRotationState() ?: return true
+        if (original.rawSnapshot && original.sourcePanel != null &&
+            (waitForReturn || PhoneRotationPolicy.mustWaitForPanel(original, panel()))
+        ) {
+            OperationLog.i(context, "PhoneRotation", "waiting for original physical panel")
+            return false
         }
+        restoreState(original)
+        if (clear) finishSnapshot()
+        return true
+    }
+
+    fun hasDeferredRotation(): Boolean = sessionJournal.deferredPhoneRotationDeadline() > 0
+
+    fun deferRotation() {
+        if (!hasDeferredRotation()) {
+            sessionJournal.deferPhoneRotation(System.currentTimeMillis() + RETURN_TIMEOUT_MS)
+            deferredStatus("waiting for original panel")
+        }
+    }
+
+    fun cancelDeferredRotation() {
+        if (hasDeferredRotation()) {
+            deferredStatus("cancelled")
+            finishSnapshot()
+        }
+    }
+
+    fun deferredDeadline(): Long = sessionJournal.deferredPhoneRotationDeadline()
+
+    private fun deferredStatus(status: String) {
+        val original = sessionJournal.phoneRotationState()
+        val mode = runCatching { readSetting("system", Settings.System.ACCELEROMETER_ROTATION) }.getOrNull()
+        val angle = runCatching { readSetting("system", Settings.System.USER_ROTATION) }.getOrNull()
+        context.getSharedPreferences("dextop_cleanup_state", Context.MODE_PRIVATE).edit()
+            .putString("phone_rotation_return_status", "$status; panel=${panel()} source=${original?.sourcePanel} " +
+                "mode=$mode angle=$angle originalMode=${original?.accelerometer} " +
+                "originalAngle=${original?.userRotation} forced=${sessionJournal.forcedPhoneRotation()}")
+            .apply()
+    }
+
+    fun deferredDecision(interactive: Boolean, folded: Boolean, otherSession: Boolean):
+        PhoneRotationPolicy.ReturnDecision {
+        val original = sessionJournal.phoneRotationState() ?: return PhoneRotationPolicy.ReturnDecision.CANCEL
+        return PhoneRotationPolicy.onPanelReturn(
+            original, panel(), interactive, folded, System.currentTimeMillis(),
+            sessionJournal.deferredPhoneRotationDeadline(), otherSession,
+            readSetting("system", Settings.System.ACCELEROMETER_ROTATION),
+            readSetting("system", Settings.System.USER_ROTATION),
+            sessionJournal.forcedPhoneRotation()
+        )
+    }
+
+    fun restoreDeferredRotation(clear: Boolean): Boolean {
+        val original = sessionJournal.phoneRotationState() ?: return false
+        if (PhoneRotationPolicy.mustWaitForPanel(original, panel())) return false
+        // The cover's lock preference may have changed while closed. Never
+        // overwrite the entire posture map on reopen. The current source
+        // panel's raw mode and angle are the only settings to restore here.
+        val currentPosture = runCatching { readSetting("secure", PhoneRotationPolicy.POSTURE_LOCK) }.getOrNull()
+        restoreState(original.copy(postureLock = currentPosture))
+        deferredStatus(if (clear) "restored" else "restored; verifying")
+        if (clear) finishSnapshot()
+        return true
+    }
+
+    private fun finishSnapshot() {
+        sessionJournal.completePhoneRotation()
+        state = null
     }
 
     /** Follow the host display while retaining the pre-session state for final restoration. */
@@ -164,6 +236,7 @@ internal class PhoneRotationController(
     }
 
     companion object {
+        private const val RETURN_TIMEOUT_MS = 600_000L
         private const val WINDOW_MANAGER_INTERFACE = "android.view.IWindowManager"
 
         fun restoreRecorded(
@@ -171,8 +244,8 @@ internal class PhoneRotationController(
             privilegedAccess: PrivilegedAccess,
             sessionJournal: SessionJournal,
             clear: Boolean = true
-        ) {
-            PhoneRotationController(context, privilegedAccess, sessionJournal).restore(clear = clear)
+        ): Boolean {
+            return PhoneRotationController(context, privilegedAccess, sessionJournal).restore(clear = clear)
         }
     }
 }
