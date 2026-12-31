@@ -1,0 +1,84 @@
+name: PR 110 exact emulator retry
+on:
+  push:
+    branches: [validation/pr110-emulator]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  launch-layout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52990138440
+          name: pr110-exact-github
+          path: apk-input
+      - name: Verify exact artifact and Android SDK location
+        shell: bash
+        run: |
+          set -euo pipefail
+          find apk-input -name SOURCE_SHA.txt -print -exec cat {} \;
+          test "$(find apk-input -name SOURCE_SHA.txt -exec cat {} \; | tr -d '[:space:]')" = aaab04c5fac966d01dc2b5f4f2f94648189d1eb7
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ls -la "$SDK"
+          SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
+          test -x "$SDKMANAGER"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "AVDMANAGER=$(dirname "$SDKMANAGER")/avdmanager" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK/emulator" >> "$GITHUB_PATH"
+          APK="$(find apk-input -name '*.apk' | head -1)"
+          test -n "$APK"
+          echo "TEST_APK=$PWD/$APK" >> "$GITHUB_ENV"
+      - name: Start AOSP API 35 emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo chmod 666 /dev/kvm
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64"
+          printf 'no\n' | "$AVDMANAGER" create avd --force --name pr110-smoke --package "system-images;android-35;google_apis;x86_64"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd pr110-smoke -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 3072 >/tmp/pr110-emulator.log 2>&1 &
+          timeout 180 "$ANDROID_HOME/platform-tools/adb" wait-for-device
+          timeout 240 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done'
+          adb shell input keyevent 82
+          adb install -r "$TEST_APK"
+      - name: Phone, tablet, inner-like and cover-like launch/layout smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p smoke
+          for entry in 'phone 1080x2400 420' 'tablet 1600x2560 320' 'inner-like 2256x2504 420' 'cover-like 904x2316 420'; do
+            read -r label size density <<< "$entry"
+            adb shell wm size "$size"
+            adb shell wm density "$density"
+            adb shell am force-stop moe.n4tsu.dextop
+            adb logcat -c
+            adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p moe.n4tsu.dextop | tee "smoke/$label-launch.txt"
+            sleep 5
+            adb shell pidof moe.n4tsu.dextop | tee "smoke/$label-pid.txt"
+            test -s "smoke/$label-pid.txt"
+            adb logcat -d -s AndroidRuntime:E > "smoke/$label-runtime.txt"
+            if grep -q 'Process: moe.n4tsu.dextop,' "smoke/$label-runtime.txt"; then cat "smoke/$label-runtime.txt"; exit 1; fi
+            adb exec-out screencap -p > "smoke/$label.png"
+            printf '%s PASS\n' "$label" | tee -a smoke/summary.txt
+          done
+          adb shell wm size reset
+          adb shell wm density reset
+          echo 'AOSP launch/layout smoke only; no physical hinge, Samsung panel firmware, Shizuku session, or rotation restoration measurement.' > smoke/scope.txt
+      - name: Collect emulator log
+        if: always()
+        run: |
+          mkdir -p smoke
+          cp /tmp/pr110-emulator.log smoke/emulator.log 2>/dev/null || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pr110-exact-emulator-smoke
+          path: smoke
