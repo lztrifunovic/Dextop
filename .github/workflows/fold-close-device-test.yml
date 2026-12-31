@@ -41,6 +41,12 @@ jobs:
           tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
           "$tools" verify --print-certs "$file"
           "$(dirname "$tools")/aapt" dump badging "$file" | grep "^package: name='moe.n4tsu.dextop'"
+          aapt="$(dirname "$tools")/aapt"
+          "$aapt" dump badging "$file" | grep "^application-label:'Dextop Fold Test'"
+          if "$aapt" dump permissions "$file" | grep -F 'moe.n4tsu.dextop.permission.CARDEX_RELAY'; then
+            echo "Duplicate companion permission must not be present in phone-only test"
+            exit 1
+          fi
           sha256sum "$file" > build/app/outputs/flutter-apk/SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
