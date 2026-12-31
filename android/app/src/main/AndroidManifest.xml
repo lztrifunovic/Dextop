@@ -35,11 +35,9 @@
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
     <!-- Brings Linux windows hosted in the launchers' tasks to the front. -->
     <uses-permission android:name="android.permission.REORDER_TASKS" />
-    <permission
-        android:name="moe.n4tsu.dextop.permission.CARDEX_RELAY"
-        android:protectionLevel="normal" />
+    <!-- Fold-close phone-only test: no duplicate companion permission. -->
     <application
-        android:label="@string/app_name"
+        android:label="Dextop Fold Test"
         android:allowBackup="false"
         android:resizeableActivity="true"
         android:name="${applicationName}"
@@ -92,7 +90,7 @@
         </service>
         <activity
             android:name=".MainActivity"
-            android:label="@string/app_name"
+            android:label="Dextop Fold Test"
             android:exported="true"
             android:launchMode="singleTop"
             android:taskAffinity="${applicationId}.phone"
@@ -111,7 +109,7 @@
         </activity>
         <activity
             android:name=".DesktopActivity"
-            android:label="@string/app_name"
+            android:label="Dextop Fold Test"
             android:exported="false"
             android:launchMode="singleTop"
             android:taskAffinity="${applicationId}.desktop"
@@ -125,7 +123,7 @@
         </activity>
         <activity
             android:name=".DextopLauncherActivity"
-            android:label="@string/app_name"
+            android:label="Dextop Fold Test"
             android:exported="true"
             android:documentLaunchMode="always"
             android:excludeFromRecents="true"
@@ -142,7 +140,7 @@
              application windows; never offered as a default launcher. -->
         <activity
             android:name=".plasma.PlasmaDesktopActivity"
-            android:label="@string/app_name"
+            android:label="Dextop Fold Test"
             android:exported="false"
             android:launchMode="singleTask"
             android:taskAffinity="${applicationId}.plasmadesktop"
@@ -163,7 +161,7 @@
             android:theme="@style/DextopCastRouteTheme" />
         <activity
             android:name=".AndroidAutoMirrorActivity"
-            android:label="@string/app_name"
+            android:label="Dextop Fold Test"
             android:exported="false"
             android:excludeFromRecents="true"
             android:resizeableActivity="true"
@@ -178,7 +176,7 @@
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|density|uiMode" />
         <activity
             android:name=".CoverBackButtonsActivity"
-            android:label="@string/app_name"
+            android:label="Dextop Fold Test"
             android:exported="false"
             android:excludeFromRecents="true"
             android:resizeableActivity="true"
@@ -186,7 +184,7 @@
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode" />
         <activity
             android:name=".CoverTrackpadActivity"
-            android:label="@string/app_name"
+            android:label="Dextop Fold Test"
             android:exported="false"
             android:excludeFromRecents="true"
             android:resizeableActivity="true"
@@ -194,7 +192,8 @@
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode" />
         <service
             android:name=".CardexRelayService"
-            android:exported="true" />
+            android:enabled="false"
+            android:exported="false" />
         <service
             android:name=".MirrorService"
             android:exported="false"
@@ -221,7 +220,7 @@
         <service
             android:name=".plasma.DextopNotificationListener"
             android:exported="true"
-            android:label="@string/app_name"
+            android:label="Dextop Fold Test"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
@@ -260,6 +259,7 @@
             android:value="2" />
         <receiver
             android:name=".CardexRecoveryReceiver"
+            android:enabled="false"
             android:exported="false">
             <intent-filter>
                 <action android:name="moe.n4tsu.dextop.action.CARDEX_INTERRUPTED" />
