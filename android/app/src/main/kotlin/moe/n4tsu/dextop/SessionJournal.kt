@@ -85,11 +85,17 @@ internal class SessionJournal(private val context: Context) {
         check(editor.commit()) { moe.n4tsu.dextop.localText("uiUnableToDiscardPersistedSystemSettingSnapshots") }
     }
 
-    fun rememberPhoneRotation(frozen: Boolean, rotation: Int) {
+    fun rememberPhoneRotation(state: PhoneRotationState) {
         if (preferences.contains("phone_rotation_frozen")) return
         check(preferences.edit()
-            .putBoolean("phone_rotation_frozen", frozen)
-            .putInt("phone_rotation_value", rotation)
+            .putBoolean("phone_rotation_frozen", state.frozen)
+            .putInt("phone_rotation_value", state.rotation)
+            .putBoolean("phone_rotation_raw", state.rawSnapshot)
+            .putString("phone_rotation_accel", state.accelerometer)
+            .putString("phone_rotation_user", state.userRotation)
+            .putString("phone_rotation_posture", state.postureLock)
+            .putString("phone_rotation_panel", state.sourcePanel)
+            .putInt("phone_rotation_user_id", state.userId)
             .commit()) { moe.n4tsu.dextop.localText("uiUnableToPersistTheOriginalPhoneRotationState") }
     }
 
@@ -97,8 +103,20 @@ internal class SessionJournal(private val context: Context) {
         if (!preferences.contains("phone_rotation_frozen")) return null
         return PhoneRotationState(
             preferences.getBoolean("phone_rotation_frozen", false),
-            preferences.getInt("phone_rotation_value", 0)
+            preferences.getInt("phone_rotation_value", 0),
+            preferences.getBoolean("phone_rotation_raw", false),
+            preferences.getString("phone_rotation_accel", null),
+            preferences.getString("phone_rotation_user", null),
+            preferences.getString("phone_rotation_posture", null),
+            preferences.getString("phone_rotation_panel", null),
+            preferences.getInt("phone_rotation_user_id", -1)
         )
+    }
+
+    fun completePhoneRotation() {
+        val editor = preferences.edit()
+        preferences.all.keys.filter { it.startsWith("phone_rotation_") }.forEach { editor.remove(it) }
+        check(editor.commit()) { "Unable to clear the restored phone rotation snapshot" }
     }
 
     fun restoreSystemSettings(): Boolean {
@@ -182,7 +200,11 @@ internal class SessionJournal(private val context: Context) {
         "updatedAt" to preferences.getLong("updated_at", 0L)
     )
 
-    fun clear() {
+    fun clear(): Boolean {
+        // Auto/cover cleanup shares this journal; a failed phone rotation
+        // restore must remain recoverable even if that other session ends.
+        if (phoneRotationState() != null) return false
         preferences.edit().clear().putString("phase", "idle").apply()
+        return true
     }
 }

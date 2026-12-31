@@ -29,9 +29,9 @@ jobs:
       - run: flutter pub get
       - name: Validate Dart
         run: flutter analyze
-      - name: Run Android fold policy tests
+      - name: Run Android fold and rotation policy tests
         working-directory: android
-        run: ./gradlew :app:testGithubDebugUnitTest --tests '*FoldClosePolicyTest'
+        run: ./gradlew :app:testGithubDebugUnitTest --tests '*FoldClosePolicyTest' --tests '*PhoneRotationPolicyTest'
       - name: Build GitHub-flavor ARM64 debug APK
         run: flutter build apk --flavor github --debug --target-platform android-arm64 --dart-define=DISTRIBUTION_CHANNEL=github
       - name: Verify APK package and signature
@@ -50,7 +50,7 @@ jobs:
           sha256sum "$file" > build/app/outputs/flutter-apk/SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: dextop-fold-close-arm64
+          name: dextop-fold-rotation-arm64
           path: |
             build/app/outputs/flutter-apk/app-github-debug.apk
             build/app/outputs/flutter-apk/SHA256SUMS

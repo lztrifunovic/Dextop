@@ -2234,7 +2234,11 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
             if (sessionJournal.snapshot()["transactionOpen"] == true) {
                 runCatching { DisplayEnvironmentSettings(this).restoreTopology() }
                     .onFailure { Log.e(logTag, "interrupted topology restoration failed", it) }
-                runCatching { sessionJournal.restoreSystemSettings() }
+                runCatching {
+                    sessionJournal.restoreSystemSettings()
+                    MainActivity.restoreOrientation()
+                    PhoneRotationController.restoreRecorded(this, privilegedAccess, sessionJournal, clear = false)
+                }
                     .onSuccess { Log.i(logTag, "restored settings from interrupted Dextop session") }
                     .onFailure { Log.e(logTag, "interrupted session restoration failed", it) }
             }
@@ -3093,6 +3097,12 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         val portrait = targetHeight > targetWidth
         requestedPortrait = portrait
         if (!autoOnlySession) {
+            val captured = runCatching { phoneRotationController.capture() }
+            if (captured.isFailure) {
+                completeStart(Result.failure(captured.exceptionOrNull()!!))
+                stop()
+                return
+            }
             applyHostDisplayOrientation(portrait)
             forcePhoneRotation(portrait)
         } else {
@@ -8567,7 +8577,6 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         unlockResumeScheduled = false
         unlockCandidateSince = 0L
         setPhoneNavigationDisabled(false)
-        releasePhoneRotation(clearSnapshot = true)
         // Detach the accessibility host first. Surface destruction normally
         // releases the VirtualDisplay immediately, which makes One UI try to
         // unregister gesture-exclusion listeners from an already removed
@@ -8596,6 +8605,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
             runCatching { internalRefreshRateController.restore() }
                 .onFailure { Log.e(logTag, "refresh-rate restoration failed", it) }
             MainActivity.restoreOrientation()
+            releasePhoneRotation()
             runCatching {
                 val home = Intent(this, MainActivity::class.java)
                     .addFlags(
@@ -10191,8 +10201,8 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
             .onFailure { OperationLog.w(this, "ExternalOutput", "phone window update failed free=$free", it) }
         setPhoneNavigationDisabled(!free)
         if (free) {
-            releasePhoneRotation()
             MainActivity.restoreOrientation()
+            releasePhoneRotation()
         } else {
             applyHostDisplayOrientation(requestedPortrait)
             forcePhoneRotation(requestedPortrait, force = true)
@@ -11745,12 +11755,12 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         suspendedForLockScreen = true
         stopHostDisplayMonitor()
         setPhoneNavigationDisabled(false)
-        releasePhoneRotation()
-        MainActivity.restoreOrientation()
         runCatching { desktopModeConfigurator.restore() }
             .onFailure { Log.e(logTag, "lock-screen settings restoration failed", it) }
         removeWindow()
         targetDisplayId = -1
+        MainActivity.restoreOrientation()
+        releasePhoneRotation()
         Log.i(
             logTag,
             "session suspended; all display and overlay windows removed " +
@@ -14264,11 +14274,11 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         val halfTurn = getSharedPreferences(PREFS, MODE_PRIVATE)
             .getBoolean(rotate180PreferenceKey(portrait), false)
         if (!force && lastForcedPhonePortrait == portrait && lastForcedPhoneHalfTurn == halfTurn) return
-        lastForcedPhonePortrait = portrait
-        lastForcedPhoneHalfTurn = halfTurn
         runCatching {
             phoneRotationController.force(portrait, halfTurn)
         }.onSuccess {
+            lastForcedPhonePortrait = portrait
+            lastForcedPhoneHalfTurn = halfTurn
             OperationLog.i(
                 this,
                 "Orientation",
@@ -14280,12 +14290,12 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         }
     }
 
-    private fun releasePhoneRotation(clearSnapshot: Boolean = false) {
+    private fun releasePhoneRotation(clearSnapshot: Boolean = false): Boolean {
         lastForcedPhonePortrait = null
         lastForcedPhoneHalfTurn = null
-        runCatching {
+        return runCatching {
             phoneRotationController.restore(clearSnapshot)
-        }.onFailure { Log.e(logTag, "phone rotation unlock failed", it) }
+        }.onFailure { Log.e(logTag, "phone rotation unlock failed", it) }.isSuccess
     }
 
     private fun stop() {
@@ -14398,7 +14408,6 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         // is complete.  Restoring them earlier is the race observed on One UI.
         if (!autoOnlySession) {
             setPhoneNavigationDisabled(false)
-            releasePhoneRotation(clearSnapshot = true)
         }
         val autoSessionActive = AndroidAutoMirrorActivity.isAutoSessionActive()
         val coverSessionActive = coverDisplayController.state().desktopActive
@@ -14425,7 +14434,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
             runCatching { internalRefreshRateController.keepCurrentValue() }
                 .onFailure { Log.e(logTag, "unable to preserve 120 Hz after disconnect", it) }
         }
-        val restored = if (autoSessionActive || coverSessionActive) {
+        val settingsRestored = if (autoSessionActive || coverSessionActive) {
             // An independent Auto or cover overlay owns the shared desktop
             // transaction until it stops. Restoring here would remove the
             // still-running independent session.
@@ -14436,7 +14445,26 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
                 sessionJournal.restoreSystemSettings()
             }.onFailure { Log.e(logTag, "settings restoration failed", it) }.isSuccess
         }
-        if (restored && !autoSessionActive && !coverSessionActive) sessionJournal.clear()
+        // Let One UI settle any panel/topology handoff before verifying
+        // the final rotation preferences. Retain the snapshot until a second
+        // pass, so a delayed settings observer cannot silently undo cleanup.
+        if (!autoOnlySession) {
+            releasePhoneRotation()
+            Handler(mainLooper).postDelayed({
+                finalizeStoppedRotation(wasActive, generation, settingsRestored)
+            }, 300)
+        } else {
+            finalizeStoppedRotation(wasActive, generation, settingsRestored)
+        }
+    }
+
+    private fun finalizeStoppedRotation(wasActive: Boolean, generation: Long, settingsRestored: Boolean) {
+        if (generation != stopCleanupGeneration) return
+        val rotationRestored = autoOnlySession || releasePhoneRotation(clearSnapshot = true)
+        val autoSessionActive = AndroidAutoMirrorActivity.isAutoSessionActive()
+        val coverSessionActive = coverDisplayController.state().desktopActive
+        val restored = settingsRestored && rotationRestored &&
+                (autoSessionActive || coverSessionActive || sessionJournal.clear())
         if (restored) {
             getSharedPreferences("dextop_cleanup_state", MODE_PRIVATE).edit()
                 .putBoolean("cleanup_pending", false)
