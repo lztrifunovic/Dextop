@@ -135,6 +135,13 @@ internal class SessionJournal(private val context: Context) {
         }
     }
 
+    fun coverReaffirmationChecked(): Boolean =
+        preferences.getBoolean("phone_rotation_cover_reaffirm_checked", false)
+
+    fun markCoverReaffirmationChecked() {
+        check(preferences.edit().putBoolean("phone_rotation_cover_reaffirm_checked", true).commit())
+    }
+
     fun deferredPhoneRotationDeadline(): Long =
         preferences.getLong("phone_rotation_return_deadline", 0L)
 

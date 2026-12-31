@@ -143,4 +143,107 @@ class PhoneRotationPolicyTest {
         assertEquals(PhoneRotationPolicy.ReturnAction.VERIFY_NOW,
             PhoneRotationPolicy.returnAction(PhoneRotationPolicy.ReturnStage.VERIFY, returned()))
     }
+    @Test fun directWriteAllowedOnlyForGrantedExactSystemValues() {
+        val angle = PhoneRotationPolicy.Write("system", "user_rotation", "0")
+        assertTrue(PhoneRotationPolicy.canWriteDirectly(angle, true))
+        assertFalse(PhoneRotationPolicy.canWriteDirectly(angle, false))
+        assertFalse(PhoneRotationPolicy.canWriteDirectly(angle.copy(value = null), true))
+        assertFalse(PhoneRotationPolicy.canWriteDirectly(angle.copy(key = "unrelated"), true))
+        assertFalse(PhoneRotationPolicy.canWriteDirectly(
+            PhoneRotationPolicy.Write("secure", PhoneRotationPolicy.POSTURE_LOCK, "0:1"), true))
+    }
+
+    @Test fun directSuccessfulReadbackAvoidsShell() {
+        val write = PhoneRotationPolicy.Write("system", "user_rotation", "0")
+        var value = "1"
+        var shellCalls = 0
+        val route = PhoneRotationPolicy.writeVerified(write, true, "1", { value }, {},
+            { value = "0"; true }, { shellCalls++; true })
+        assertEquals(PhoneRotationPolicy.WriteRoute.DIRECT, route)
+        assertEquals(0, shellCalls)
+    }
+
+    @Test fun directDeniedOrUnavailableFallsBackToShellAndVerifies() {
+        val write = PhoneRotationPolicy.Write("system", "user_rotation", "0")
+        var value = "1"
+        var calls = 0
+        val route = PhoneRotationPolicy.writeVerified(write, true, "1", { value }, {},
+            { throw SecurityException("denied") }, { calls++; value = "0"; true })
+        assertEquals(PhoneRotationPolicy.WriteRoute.SHELL, route)
+        assertEquals(1, calls)
+        value = "1"
+        val denied = PhoneRotationPolicy.writeVerified(write, false, "1", { value }, {},
+            { fail("must not call provider when denied"); false }, { value = "0"; true })
+        assertEquals(PhoneRotationPolicy.WriteRoute.SHELL, denied)
+    }
+
+    @Test fun directFalseWithVerifiedReadbackDoesNotRewrite() {
+        val write = PhoneRotationPolicy.Write("system", "user_rotation", "0")
+        var value = "1"
+        val route = PhoneRotationPolicy.writeVerified(write, true, "1", { value }, {},
+            { value = "0"; false }, { fail("already restored"); false })
+        assertEquals(PhoneRotationPolicy.WriteRoute.DIRECT, route)
+    }
+
+    @Test fun changedUserValueNeverGetsFallback() {
+        val write = PhoneRotationPolicy.Write("system", "user_rotation", "0")
+        var value = "1"
+        assertThrows(IllegalStateException::class.java) {
+            PhoneRotationPolicy.writeVerified(write, true, "1", { value }, {},
+                { value = "3"; false }, { fail("user value must not be overwritten"); false })
+        }
+        assertThrows(IllegalStateException::class.java) {
+            PhoneRotationPolicy.writeVerified(write, true, "1", { value }, {},
+                { fail("stale snapshot must not write"); false }, { fail("stale snapshot"); false })
+        }
+    }
+
+    @Test fun coverHandoffBeforeFallbackBlocksShell() {
+        val write = PhoneRotationPolicy.Write("system", "user_rotation", "0")
+        var panelChecks = 0
+        assertThrows(IllegalStateException::class.java) {
+            PhoneRotationPolicy.writeVerified(write, true, "1", { "1" },
+                { check(++panelChecks == 1) { "panel changed" } }, { false },
+                { fail("wrong panel"); false })
+        }
+    }
+
+    @Test fun missingValueDeletionUsesExistingShellAndVerifies() {
+        val write = PhoneRotationPolicy.Write("system", "user_rotation", null)
+        var value: String? = "1"
+        val route = PhoneRotationPolicy.writeVerified(write, false, "1", { value }, {},
+            { fail("null is deletion, not direct write"); false }, { value = null; true })
+        assertEquals(PhoneRotationPolicy.WriteRoute.SHELL, route)
+    }
+
+    @Test fun closeThenOpenLockedThenUnlockInnerUsesDisplayReturn() {
+        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(panel = cover))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(displayReady = false))
+        assertEquals(PhoneRotationPolicy.ReturnAction.APPLY_NOW,
+            PhoneRotationPolicy.returnAction(PhoneRotationPolicy.ReturnStage.FIRST, returned()))
+    }
+
+    @Test fun closeThenUnlockCoverThenOpenAlreadyUnlockedWaitsForInner() {
+        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT,
+            returned(panel = cover, displayReady = true, confirmedReturn = true))
+        assertEquals(PhoneRotationPolicy.ReturnAction.APPLY_NOW,
+            PhoneRotationPolicy.returnAction(PhoneRotationPolicy.ReturnStage.FIRST, returned()))
+    }
+    private fun coverExperimentSnapshot() =
+        PhoneRotationState(true, 0, true, "0", "0", null, "2256x2504", 0)
+
+    @Test fun exactPortraitLockedCoverCanReaffirmWithoutChangingPreference() {
+        assertNull(PhoneRotationPolicy.coverReaffirmSkipReason(
+            coverExperimentSnapshot(), "904x2316", "0", "0", 0, null))
+    }
+    @Test fun anyCoverModeAngleOrMappingMismatchSkips() {
+        val original = coverExperimentSnapshot()
+        assertNotNull(PhoneRotationPolicy.coverReaffirmSkipReason(original, "904x2316", "1", "0", 0, null))
+        assertNotNull(PhoneRotationPolicy.coverReaffirmSkipReason(original, "904x2316", "0", "1", 1, null))
+        assertNotNull(PhoneRotationPolicy.coverReaffirmSkipReason(original, "904x2316", "0", "0", 1, null))
+        assertNotNull(PhoneRotationPolicy.coverReaffirmSkipReason(original, "2316x904", "0", "0", 0, null))
+        assertNotNull(PhoneRotationPolicy.coverReaffirmSkipReason(original, "2256x2504", "0", "0", 0, null))
+        assertNotNull(PhoneRotationPolicy.coverReaffirmSkipReason(original, "904x2316", "0", "0", 0, "0:1:2:1"))
+        assertNotNull(PhoneRotationPolicy.coverReaffirmSkipReason(original.copy(userRotation = "1"), "904x2316", "0", "0", 0, null))
+    }
 }

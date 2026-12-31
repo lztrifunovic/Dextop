@@ -4,6 +4,8 @@ import android.content.Context
 import android.view.Display
 import android.provider.Settings
 import android.os.SystemClock
+import android.Manifest
+import android.content.pm.PackageManager
 
 /** Restores the default display's exact pre-session rotation policy. */
 internal class PhoneRotationController(
@@ -56,6 +58,9 @@ internal class PhoneRotationController(
         if (!hasDeferredRotation()) {
             notePanelDeparture()
             sessionJournal.deferPhoneRotation(SystemClock.elapsedRealtime() + RETURN_TIMEOUT_MS, currentBoot())
+            context.getSharedPreferences("dextop_cleanup_state", Context.MODE_PRIVATE).edit()
+                .remove("phone_rotation_return_timing")
+                .putString("phone_rotation_cover_reaffirm_status", "waiting for settled unlocked cover").apply()
             deferredStatus("waiting for original panel")
         }
     }
@@ -108,17 +113,123 @@ internal class PhoneRotationController(
         )
     }
 
-    fun restoreDeferredRotation(clear: Boolean, openHinge: Boolean, folded: Boolean, otherSession: Boolean): Boolean {
+    fun restoreDeferredRotation(
+        clear: Boolean,
+        openHinge: Boolean,
+        folded: Boolean,
+        otherSession: Boolean,
+        observedAt: Long
+    ): Boolean {
         val original = sessionJournal.phoneRotationState() ?: return false
         if (deferredDecision(openHinge, folded, otherSession) != PhoneRotationPolicy.ReturnDecision.RESTORE) return false
-        // The cover's lock preference may have changed while closed. Never
-        // overwrite the entire posture map on reopen. The current source
-        // panel's raw mode and angle are the only settings to restore here.
-        val currentPosture = runCatching { readSetting("secure", PhoneRotationPolicy.POSTURE_LOCK) }.getOrNull()
-        restoreState(original.copy(postureLock = currentPosture))
-        deferredStatus(if (clear) "restored" else "restored; verifying")
+        if (!clear && !sessionJournal.coverReaffirmationChecked()) {
+            context.getSharedPreferences("dextop_cleanup_state", Context.MODE_PRIVATE).edit()
+                .putString("phone_rotation_cover_reaffirm_status", "skipped: source returned before settled unlocked cover").apply()
+        }
+        val start = SystemClock.elapsedRealtime()
+        val observedDisplay = defaultDisplay()
+        val beforePanel = panel(observedDisplay)
+        val beforeState = observedDisplay?.state
+        val beforeRotation = observedDisplay?.rotation
+        val writes = mutableListOf<String>()
+        var completed = false
+        try {
+            // The cover's lock preference may have changed while closed.
+            // Never overwrite its posture map when restoring the source.
+            val currentPosture = runCatching { readSetting("secure", PhoneRotationPolicy.POSTURE_LOCK) }.getOrNull()
+            restoreState(original.copy(postureLock = currentPosture), preferDirect = true, timings = writes)
+            completed = true
+        } finally {
+            val end = SystemClock.elapsedRealtime()
+            val display = defaultDisplay()
+            val prefs = context.getSharedPreferences("dextop_cleanup_state", Context.MODE_PRIVATE)
+            val label = if (clear) "verification" else "initial"
+            val timing = "$label observationElapsedMs=$observedAt " +
+                "panel=$beforePanel state=$beforeState rotationBefore=$beforeRotation " +
+                "startAfterObservationMs=${start - observedAt} totalMs=${end - start} " +
+                "writes=${writes.joinToString(",").ifEmpty { "none" }} " +
+                "rotationAfter=${display?.rotation} panelAfter=${panel(display)} " +
+                "stateAfter=${display?.state} " +
+                "angleAfter=${runCatching { readSetting("system", Settings.System.USER_ROTATION) }.getOrNull()} " +
+                "modeAfter=${runCatching { readSetting("system", Settings.System.ACCELEROMETER_ROTATION) }.getOrNull()} success=$completed"
+            val previous = prefs.getString("phone_rotation_return_timing", "").orEmpty()
+            prefs.edit().putString("phone_rotation_return_timing",
+                listOf(previous, timing).filter { it.isNotBlank() }.joinToString(" | ").takeLast(2000)).apply()
+            deferredStatus(if (!completed) "restore failed" else if (clear) "restored" else "restored; verifying")
+        }
         if (clear) finishSnapshot()
         return true
+    }
+
+    /** TEST-ONLY: at first settled cover unlock, reassert an already identical WMS lock. */
+    fun reaffirmSettledCover(trigger: String) {
+        if (!hasDeferredRotation() || sessionJournal.coverReaffirmationChecked()) return
+        val original = sessionJournal.phoneRotationState() ?: return
+        val display = defaultDisplay()
+        val currentPanel = panel(display)
+        // No write or one-shot consumption until we actually have an awake
+        // cover panel. An inner return is handled by the existing recovery.
+        if (display?.state != Display.STATE_ON ||
+            !PhoneRotationPolicy.differentPhysicalPanel(original.sourcePanel, currentPanel)
+        ) return
+        fun status(detail: String) {
+            val prefs = context.getSharedPreferences("dextop_cleanup_state", Context.MODE_PRIVATE)
+            prefs.edit().putString("phone_rotation_cover_reaffirm_status",
+                "$trigger elapsedMs=${SystemClock.elapsedRealtime()} panel=$currentPanel " +
+                    "source=${original.sourcePanel} $detail").apply()
+        }
+        // One test per fold-stop session, even if the exact value is not
+        // eligible. Don't keep trying as a user changes settings on cover.
+        sessionJournal.markCoverReaffirmationChecked()
+        val boot = currentBoot()
+        if (boot < 0 || boot != sessionJournal.deferredPhoneRotationBoot() ||
+            SystemClock.elapsedRealtime() >= deferredDeadline() || original.userId != userId()
+        ) { status("skipped: stale or different user"); return }
+        val mode = readSetting("system", Settings.System.ACCELEROMETER_ROTATION)
+        val angle = readSetting("system", Settings.System.USER_ROTATION)
+        val posture = runCatching { readSetting("secure", PhoneRotationPolicy.POSTURE_LOCK) }.getOrNull()
+        val skip = PhoneRotationPolicy.coverReaffirmSkipReason(original, currentPanel, mode, angle, display.rotation, posture)
+        if (skip != null) { status("skipped: $skip mode=$mode angle=$angle rotation=${display.rotation}"); return }
+        val type = runCatching { Class.forName(WINDOW_MANAGER_INTERFACE) }.getOrNull()
+        val service = runCatching { privilegedAccess.service("window", WINDOW_MANAGER_INTERFACE) }.getOrNull()
+        if (type == null || service == null) { status("skipped: WMS verification unavailable"); return }
+        val frozenMethod = type.methods.firstOrNull {
+            it.name == "isDisplayRotationFrozen" && it.parameterTypes.size == 1
+        }
+        val userAngleMethod = type.methods.firstOrNull {
+            it.name == "getDisplayUserRotation" && it.parameterTypes.size == 1
+        }
+        val wmFrozen = runCatching { frozenMethod?.invoke(service, Display.DEFAULT_DISPLAY) as? Boolean }.getOrNull()
+        val wmAngle = runCatching { userAngleMethod?.invoke(service, Display.DEFAULT_DISPLAY) as? Int }.getOrNull()
+        if (wmFrozen != true || wmAngle != 0) {
+            status("skipped: WMS lock not confirmed frozen=$wmFrozen angle=$wmAngle")
+            return
+        }
+        // Reconfirm both physical cover and exact already-selected lock
+        // immediately before asking WMS to reassert that very same state.
+        val before = defaultDisplay()
+        if (before?.state != Display.STATE_ON || panel(before) != currentPanel ||
+            PhoneRotationPolicy.coverReaffirmSkipReason(original, panel(before),
+                readSetting("system", Settings.System.ACCELEROMETER_ROTATION),
+                readSetting("system", Settings.System.USER_ROTATION), before.rotation,
+                runCatching { readSetting("secure", PhoneRotationPolicy.POSTURE_LOCK) }.getOrNull()) != null
+        ) { status("skipped: changed cover state before reaffirm"); return }
+        val start = SystemClock.elapsedRealtime()
+        runCatching { setFrozen(0) }.onFailure {
+            status("attempt failed: ${it.javaClass.simpleName} durationMs=${SystemClock.elapsedRealtime() - start}")
+            return
+        }
+        val after = defaultDisplay()
+        val modeAfter = readSetting("system", Settings.System.ACCELEROMETER_ROTATION)
+        val angleAfter = readSetting("system", Settings.System.USER_ROTATION)
+        val frozenAfter = runCatching { frozenMethod?.invoke(service, Display.DEFAULT_DISPLAY) as? Boolean }.getOrNull()
+        val wmAngleAfter = runCatching { userAngleMethod?.invoke(service, Display.DEFAULT_DISPLAY) as? Int }.getOrNull()
+        val unchanged = panel(after) == currentPanel && after?.rotation == 0 && modeAfter == "0" && angleAfter == "0" &&
+            frozenAfter == true && wmAngleAfter == 0
+        status("attempted WMS same-lock reaffirm durationMs=${SystemClock.elapsedRealtime() - start} " +
+            "modeBefore=$mode angleBefore=$angle modeAfter=$modeAfter angleAfter=$angleAfter " +
+            "rotationAfter=${after?.rotation} wmFrozenAfter=$frozenAfter wmAngleAfter=$wmAngleAfter " +
+            "unchanged=$unchanged; inner fallback retained")
     }
 
     private fun finishSnapshot() {
@@ -172,30 +283,83 @@ internal class PhoneRotationController(
         if (namespace == "secure") Settings.Secure.getString(context.contentResolver, key)
         else Settings.System.getString(context.contentResolver, key)
 
-    private fun restoreState(original: PhoneRotationState) {
+    private fun restoreState(
+        original: PhoneRotationState,
+        preferDirect: Boolean = false,
+        timings: MutableList<String>? = null
+    ) {
         if (!original.rawSnapshot) {
             // Backward compatibility for a journal written by an older build.
             if (original.frozen) setFrozen(original.rotation) else thaw()
         } else {
             check(original.userId == userId()) { "Phone rotation belongs to a different Android user" }
-            val writes = PhoneRotationPolicy.restoreWrites(
-                original, panel(),
-                readSetting("system", Settings.System.ACCELEROMETER_ROTATION),
-                readSetting("system", Settings.System.USER_ROTATION),
-                runCatching { readSetting("secure", PhoneRotationPolicy.POSTURE_LOCK) }.getOrNull()
-            )
+            val modeBefore = readSetting("system", Settings.System.ACCELEROMETER_ROTATION)
+            val angleBefore = readSetting("system", Settings.System.USER_ROTATION)
+            val postureBefore = runCatching { readSetting("secure", PhoneRotationPolicy.POSTURE_LOCK) }.getOrNull()
+            if (preferDirect) {
+                check(PhoneRotationPolicy.stillOwned(original, modeBefore, angleBefore, sessionJournal.forcedPhoneRotation())) {
+                    "Rotation preference changed before restore"
+                }
+            }
+            val writes = PhoneRotationPolicy.restoreWrites(original, panel(), modeBefore, angleBefore, postureBefore)
             for (write in writes) {
                 if (readSetting(write.namespace, write.key) == write.value) continue
-                // Use the existing privileged settings bridge for this exact
-                // Android user, not the foreground user at the time of stop.
-                val args = if (write.value == null) {
-                    arrayOf("settings", "--user", userId().toString(), "delete", write.namespace, write.key)
-                } else {
-                    arrayOf("settings", "--user", userId().toString(), "put", write.namespace, write.key, write.value)
+                // Keep legacy/manual stop unchanged. On a confirmed deferred
+                // return, use the already-granted same-user provider directly
+                // for the two known system rotation keys; avoid spawning a
+                // privileged settings process on the first visible frame.
+                fun shell(): Boolean {
+                    val args = if (write.value == null) {
+                        arrayOf("settings", "--user", userId().toString(), "delete", write.namespace, write.key)
+                    } else {
+                        arrayOf("settings", "--user", userId().toString(), "put", write.namespace, write.key, write.value)
+                    }
+                    return privilegedAccess.execute(*args).succeeded
                 }
-                val result = privilegedAccess.execute(*args)
-                check(result.succeeded && readSetting(write.namespace, write.key) == write.value) {
-                    "Unable to restore phone rotation setting ${write.key}"
+                if (!preferDirect) {
+                    check(shell() && readSetting(write.namespace, write.key) == write.value) {
+                        "Unable to restore phone rotation setting ${write.key}"
+                    }
+                    continue
+                }
+                val directAllowed = PhoneRotationPolicy.canWriteDirectly(write,
+                    context.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED)
+                var directMs: Long? = null
+                var shellMs: Long? = null
+                var route: PhoneRotationPolicy.WriteRoute? = null
+                try {
+                    route = PhoneRotationPolicy.writeVerified(
+                        write, directAllowed,
+                        expectedBefore = when (write.key) {
+                            Settings.System.ACCELEROMETER_ROTATION -> modeBefore
+                            Settings.System.USER_ROTATION -> angleBefore
+                            else -> postureBefore
+                        },
+                        read = { readSetting(write.namespace, write.key) },
+                        checkPanel = {
+                            val display = defaultDisplay()
+                            check(display?.state == Display.STATE_ON &&
+                                !PhoneRotationPolicy.mustWaitForPanel(original, panel(display))) {
+                                "Original display is no longer active"
+                            }
+                            check(original.userId == userId())
+                        },
+                        direct = {
+                            val started = SystemClock.elapsedRealtime()
+                            try {
+                                Settings.System.putString(context.contentResolver, write.key, write.value)
+                            } finally {
+                                directMs = SystemClock.elapsedRealtime() - started
+                            }
+                        },
+                        shell = {
+                            val started = SystemClock.elapsedRealtime()
+                            try { shell() } finally { shellMs = SystemClock.elapsedRealtime() - started }
+                        }
+                    )
+                } finally {
+                    timings?.add("${write.key}:${route?.name ?: "FAILED"} directMs=$directMs shellMs=$shellMs " +
+                        "readback=${runCatching { readSetting(write.namespace, write.key) }.getOrNull()}")
                 }
             }
         }

@@ -33,14 +33,14 @@ jobs:
         working-directory: android
         run: ./gradlew :app:testGithubDebugUnitTest --tests '*FoldClosePolicyTest' --tests '*PhoneRotationPolicyTest'
       - name: Build GitHub-flavor ARM64 debug APK
-        run: flutter build apk --flavor github --debug --target-platform android-arm64 --dart-define=DISTRIBUTION_CHANNEL=github
+        run: flutter build apk --flavor github --debug --build-name=2.0.0-rot-cover --target-platform android-arm64 --dart-define=DISTRIBUTION_CHANNEL=github
       - name: Verify APK package and signature
         run: |
           set -euo pipefail
           file=build/app/outputs/flutter-apk/app-github-debug.apk
           tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
           "$tools" verify --print-certs "$file"
-          "$(dirname "$tools")/aapt" dump badging "$file" | grep "^package: name='moe.n4tsu.dextop'"
+          "$(dirname "$tools")/aapt" dump badging "$file" | grep "^package: name='moe.n4tsu.dextop'.*versionName='2.0.0-rot-cover'"
           aapt="$(dirname "$tools")/aapt"
           "$aapt" dump badging "$file" | grep "^application-label:'Dextop Fold Test'"
           if "$aapt" dump permissions "$file" | grep -F 'moe.n4tsu.dextop.permission.CARDEX_RELAY'; then
@@ -50,7 +50,7 @@ jobs:
           sha256sum "$file" > build/app/outputs/flutter-apk/SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: dextop-fold-rotation-arm64
+          name: dextop-fold-rotation-cover-arm64
           path: |
             build/app/outputs/flutter-apk/app-github-debug.apk
             build/app/outputs/flutter-apk/SHA256SUMS

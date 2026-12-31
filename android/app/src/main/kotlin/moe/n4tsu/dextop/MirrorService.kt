@@ -2093,6 +2093,9 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (!active) {
+                if (intent?.action == Intent.ACTION_SCREEN_ON || intent?.action == Intent.ACTION_USER_PRESENT) {
+                    maybeReaffirmSettledCover(intent?.action.orEmpty())
+                }
                 scheduleDeferredRotationRecovery()
                 return
             }
@@ -14332,12 +14335,30 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         }.getOrDefault(RotationRelease.FAILED)
     }
 
+    // TEST-ONLY experiment for the confirmed Fold8 Ultra hardware; not
+    // part of the independent rotation fix or ordinary fold behavior.
+    private fun maybeReaffirmSettledCover(trigger: String) {
+        val model = Build.MODEL.uppercase().filter(Char::isLetterOrDigit)
+        if (!Build.MANUFACTURER.equals("samsung", true) || Build.VERSION.SDK_INT != 37 ||
+            (!FOLD8_ULTRA_MODEL_IDS.contains(model) &&
+                !Build.DEVICE.uppercase().startsWith(FOLD8_ULTRA_DEVICE_PREFIX))
+        ) return
+        if (active || stopping || pending != null || serviceDestroyed || instance !== this ||
+            !phoneRotationController.hasDeferredRotation() || hasIndependentFoldCloseOutput()
+        ) return
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        if (keyguard.isDeviceLocked || keyguard.isKeyguardLocked) return
+        runCatching { phoneRotationController.reaffirmSettledCover(trigger) }
+            .onFailure { Log.e(logTag, "cover rotation reaffirmation experiment failed", it) }
+    }
+
     private fun scheduleDeferredRotationRecovery(
         stage: PhoneRotationPolicy.ReturnStage = PhoneRotationPolicy.ReturnStage.FIRST
     ) {
         if (!phoneRotationController.hasDeferredRotation() || deferredRotationCheckScheduled ||
             active || stopping || serviceDestroyed || instance !== this
         ) return
+        val observedAt = SystemClock.elapsedRealtime()
         val generation = deferredRotationGeneration
         val freshAngle = hingeAngle?.takeIf {
             latestPhysicalHingeAt?.let { at ->
@@ -14384,7 +14405,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
                 deferredRotationCheckScheduled = true
                 val start = SystemClock.elapsedRealtime()
                 val result = runCatching {
-                    phoneRotationController.restoreDeferredRotation(verifying, openHinge, folded, otherSession)
+                    phoneRotationController.restoreDeferredRotation(verifying, openHinge, folded, otherSession, observedAt)
                 }.onFailure { Log.e(logTag, "deferred rotation restore failed", it) }.getOrDefault(false)
                 deferredRotationCheckScheduled = false
                 Log.i(logTag, "rotation return stage=$stage complete=$result applyMs=${SystemClock.elapsedRealtime() - start}")
@@ -14601,7 +14622,10 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         autoOnlySession = false
         AutoSplitPlacement.clear()
         completeStart(Result.failure(IllegalStateException(moe.n4tsu.dextop.localText("uiDextopWasStoppedBeforeStartupCompleted"))))
-        if (rotationDeferred) scheduleDeferredRotationRecovery()
+        if (rotationDeferred) {
+            maybeReaffirmSettledCover("fold_teardown_complete")
+            scheduleDeferredRotationRecovery()
+        }
         Log.i(logTag, "stopped; cleanup ready for a new session")
     }
 

@@ -81,9 +81,71 @@ internal object PhoneRotationPolicy {
         ) return ReturnDecision.WAIT
         // A different lock/angle means the owner or another system policy
         // has chosen something else since Dextop exited. Don't overwrite it.
-        val alreadyOriginal = mode == original.accelerometer && angle == original.userRotation
-        val stillDextop = mode == "0" && forcedAngle != null && angle == forcedAngle
-        return if (alreadyOriginal || stillDextop) ReturnDecision.RESTORE else ReturnDecision.RECHECK
+        return if (stillOwned(original, mode, angle, forcedAngle)) ReturnDecision.RESTORE
+            else ReturnDecision.RECHECK
+    }
+
+    fun stillOwned(original: PhoneRotationState, mode: String?, angle: String?, forcedAngle: String?): Boolean =
+        (mode == original.accelerometer && angle == original.userRotation) ||
+            (mode == "0" && forcedAngle != null && angle == forcedAngle)
+
+    enum class WriteRoute { UNCHANGED, DIRECT, SHELL }
+
+    fun canWriteDirectly(write: Write, granted: Boolean): Boolean =
+        granted && write.value != null && write.namespace == "system" &&
+            write.key in setOf("user_rotation", "accelerometer_rotation")
+
+    /** Verified exact-key write. An intervening user change must never trigger a retry. */
+    fun writeVerified(
+        write: Write,
+        directAllowed: Boolean,
+        expectedBefore: String?,
+        read: () -> String?,
+        checkPanel: () -> Unit,
+        direct: () -> Boolean,
+        shell: () -> Boolean
+    ): WriteRoute {
+        val before = read()
+        if (before == write.value) return WriteRoute.UNCHANGED
+        check(before == expectedBefore) { "Rotation preference changed before restore" }
+        if (directAllowed) {
+            checkPanel()
+            runCatching(direct)
+            val afterDirect = read()
+            if (afterDirect == write.value) return WriteRoute.DIRECT
+            check(afterDirect == before) { "Rotation preference changed while restoring" }
+        }
+        checkPanel()
+        val beforeShell = read()
+        if (beforeShell == write.value) return if (directAllowed) WriteRoute.DIRECT else WriteRoute.UNCHANGED
+        check(beforeShell == before) { "Rotation preference changed before fallback" }
+        val success = shell()
+        check(success && read() == write.value) { "Unable to restore phone rotation setting ${write.key}" }
+        return WriteRoute.SHELL
+    }
+
+    // TEST-ONLY: reaffirm exactly the already locked portrait preference
+    // on the confirmed cover. No other mode, mapping or angle is permitted.
+    fun coverReaffirmSkipReason(
+        original: PhoneRotationState, coverPanel: String?,
+        mode: String?, angle: String?, renderedRotation: Int?, posture: String?
+    ): String? {
+        fun dimensions(value: String?): List<Int>? =
+            value?.split('x')?.mapNotNull(String::toIntOrNull)
+                ?.takeIf { it.size == 2 && it.all { dimension -> dimension > 0 } }
+        val source = dimensions(original.sourcePanel) ?: return "source panel unavailable"
+        val cover = dimensions(coverPanel) ?: return "cover panel unavailable"
+        if (!differentPhysicalPanel(original.sourcePanel, coverPanel)) return "not cover"
+        if (source[0] >= source[1] || cover[0] >= cover[1] ||
+            source[0].toFloat() / source[1] < 0.68f || cover[0].toFloat() / cover[1] >= 0.62f
+        ) return "incompatible natural panel mapping"
+        if (!original.rawSnapshot || !original.frozen ||
+            original.accelerometer != "0" || original.userRotation != "0"
+        ) return "original is not exact portrait lock"
+        if (mode != "0" || angle != "0" || renderedRotation != 0) return "cover preference differs"
+        if (original.postureLock != null || posture?.let(::validPostureLock) == true)
+            return "posture-specific rotation preference present"
+        return null
     }
 
     fun restoreWrites(

@@ -137,6 +137,12 @@ internal class DiagnosticReport(private val context: Context) {
         sb.append(line("phone_rotation_return_status", context.getSharedPreferences(
             "dextop_cleanup_state", Context.MODE_PRIVATE
         ).getString("phone_rotation_return_status", null)))
+        sb.append(line("phone_rotation_return_timing", context.getSharedPreferences(
+            "dextop_cleanup_state", Context.MODE_PRIVATE
+        ).getString("phone_rotation_return_timing", null)))
+        sb.append(line("phone_rotation_cover_reaffirm_status", context.getSharedPreferences(
+            "dextop_cleanup_state", Context.MODE_PRIVATE
+        ).getString("phone_rotation_cover_reaffirm_status", null)))
         sb.append("\n[LAST COMPLETED DEXTOP SESSION]\n")
         sb.append(OperationLog.readLastSession(context).ifBlank { "(empty)\n" })
         return sb.toString()
