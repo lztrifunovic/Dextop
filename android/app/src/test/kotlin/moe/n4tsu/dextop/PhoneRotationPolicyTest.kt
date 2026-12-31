@@ -68,11 +68,12 @@ class PhoneRotationPolicyTest {
         assertTrue(writes(original, cover, mode = "1", angle = "1", posture = "0:2:2:1").isEmpty())
     }
     private fun returned(
-        panel: String? = inner, interactive: Boolean = true, folded: Boolean = false,
-        now: Long = 500, deadline: Long = 600000, otherSession: Boolean = false,
+        panel: String? = inner, displayReady: Boolean = true, confirmedReturn: Boolean = true,
+        folded: Boolean = false, sameBoot: Boolean = true, now: Long = 500,
+        deadline: Long = 86400000, otherSession: Boolean = false,
         mode: String? = "0", angle: String? = "0", forced: String? = "0"
-    ) = PhoneRotationPolicy.onPanelReturn(snapshot(), panel, interactive, folded, now, deadline,
-        otherSession, mode, angle, forced)
+    ) = PhoneRotationPolicy.onPanelReturn(snapshot(), panel, displayReady, confirmedReturn,
+        folded, sameBoot, now, deadline, otherSession, mode, angle, forced)
 
     @Test fun rotatedModeDimensionsAreSamePhysicalPanel() {
         assertTrue(PhoneRotationPolicy.samePhysicalPanel(inner, "1848x2448"))
@@ -81,7 +82,7 @@ class PhoneRotationPolicyTest {
     }
     @Test fun foldedStaleInnerPanelDoesNotTriggerRestore() {
         assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(folded = true))
-        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(interactive = false))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(displayReady = false))
     }
     @Test fun coverAndMissingPanelWaitUntilOriginalReturns() {
         assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(panel = cover))
@@ -90,16 +91,56 @@ class PhoneRotationPolicyTest {
     }
     @Test fun delayedReopenBeforeDeadlineRestores() {
         assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(panel = cover, now = 60000))
-        assertEquals(PhoneRotationPolicy.ReturnDecision.RESTORE, returned(now = 599000))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.RESTORE, returned(now = 86399000))
     }
     @Test fun lateReopenOrNewSessionCancelsOldRestore() {
-        assertEquals(PhoneRotationPolicy.ReturnDecision.CANCEL, returned(now = 600000))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.CANCEL, returned(now = 86400000))
         assertEquals(PhoneRotationPolicy.ReturnDecision.CANCEL, returned(otherSession = true))
     }
     @Test fun changedUserOrientationIsNotOverwritten() {
-        assertEquals(PhoneRotationPolicy.ReturnDecision.CANCEL, returned(angle = "3"))
-        assertEquals(PhoneRotationPolicy.ReturnDecision.CANCEL, returned(mode = "1"))
-        assertEquals(PhoneRotationPolicy.ReturnDecision.CANCEL, returned(forced = null))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.RECHECK, returned(angle = "3"))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.RECHECK, returned(mode = "1"))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.RECHECK, returned(forced = null))
         assertEquals(PhoneRotationPolicy.ReturnDecision.RESTORE, returned(angle = "1"))
+    }
+    @Test fun firstConfirmedActiveSourceEventRestoresImmediately() {
+        // No arbitrary wait or power-interactivity flag in the policy.
+        assertEquals(PhoneRotationPolicy.ReturnDecision.RESTORE, returned(now = 1))
+    }
+    @Test fun staleSourceModeWithoutPhysicalDepartureOrOpenEvidenceWaits() {
+        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(confirmedReturn = false))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.RESTORE, returned(confirmedReturn = true))
+    }
+    @Test fun unknownOrScreenOffPanelNeverWrites() {
+        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(panel = null))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(displayReady = false))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.WAIT, returned(panel = cover, displayReady = true))
+    }
+    @Test fun overnightSameBootReopenAndRebootGuard() {
+        assertEquals(PhoneRotationPolicy.ReturnDecision.RESTORE, returned(now = 43200000))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.CANCEL, returned(now = 500, sameBoot = false))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.CANCEL, returned(now = 86400000, sameBoot = true))
+    }
+    @Test fun transientCoverSettingIsRecheckedWithoutWriting() {
+        assertEquals(PhoneRotationPolicy.ReturnDecision.RECHECK, returned(mode = "1"))
+        assertEquals(PhoneRotationPolicy.ReturnDecision.RESTORE, returned(mode = "0"))
+    }
+    @Test fun timingAppliesFirstConfirmedReturnWithNoScheduledWait() {
+        val action = PhoneRotationPolicy.returnAction(
+            PhoneRotationPolicy.ReturnStage.FIRST, returned(now = 1))
+        assertEquals(PhoneRotationPolicy.ReturnAction.APPLY_NOW, action)
+        assertEquals(250L, PhoneRotationPolicy.VERIFY_AFTER_WRITE_MS)
+    }
+    @Test fun mismatchIsCheckedOnlyOnceWithin50msThenAppliedOrCancelled() {
+        val mismatch = returned(mode = "1")
+        assertEquals(PhoneRotationPolicy.ReturnAction.CHECK_ONCE,
+            PhoneRotationPolicy.returnAction(PhoneRotationPolicy.ReturnStage.FIRST, mismatch))
+        assertEquals(50L, PhoneRotationPolicy.HANDOFF_RECHECK_MS)
+        assertEquals(PhoneRotationPolicy.ReturnAction.CANCEL,
+            PhoneRotationPolicy.returnAction(PhoneRotationPolicy.ReturnStage.HANDOFF_RECHECK, mismatch))
+        assertEquals(PhoneRotationPolicy.ReturnAction.APPLY_NOW,
+            PhoneRotationPolicy.returnAction(PhoneRotationPolicy.ReturnStage.HANDOFF_RECHECK, returned()))
+        assertEquals(PhoneRotationPolicy.ReturnAction.VERIFY_NOW,
+            PhoneRotationPolicy.returnAction(PhoneRotationPolicy.ReturnStage.VERIFY, returned()))
     }
 }

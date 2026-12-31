@@ -119,14 +119,27 @@ internal class SessionJournal(private val context: Context) {
 
     fun forcedPhoneRotation(): String? = preferences.getString("phone_rotation_forced", null)
 
-    fun deferPhoneRotation(deadline: Long) {
-        check(preferences.edit().putLong("phone_rotation_return_deadline", deadline).commit()) {
+    fun recordPhoneRotationPanelDeparture() {
+        if (!hasPhoneRotationPanelDeparture()) {
+            check(preferences.edit().putBoolean("phone_rotation_panel_departed", true).commit())
+        }
+    }
+
+    fun hasPhoneRotationPanelDeparture(): Boolean =
+        preferences.getBoolean("phone_rotation_panel_departed", false)
+
+    fun deferPhoneRotation(deadline: Long, bootCount: Int) {
+        check(preferences.edit().putLong("phone_rotation_return_deadline", deadline)
+            .putInt("phone_rotation_return_boot", bootCount).commit()) {
             "Unable to persist deferred phone rotation"
         }
     }
 
     fun deferredPhoneRotationDeadline(): Long =
         preferences.getLong("phone_rotation_return_deadline", 0L)
+
+    fun deferredPhoneRotationBoot(): Int =
+        preferences.getInt("phone_rotation_return_boot", -1)
 
     // Desktop teardown is complete. Keep only the bounded rotation recovery,
     // not a recoverable desktop workspace which might restart on unlock.

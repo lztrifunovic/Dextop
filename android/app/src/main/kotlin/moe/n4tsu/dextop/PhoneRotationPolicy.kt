@@ -41,13 +41,29 @@ internal object PhoneRotationPolicy {
         original.rawSnapshot && original.sourcePanel != null &&
             (panel == null || differentPhysicalPanel(original.sourcePanel, panel))
 
-    enum class ReturnDecision { WAIT, RESTORE, CANCEL }
+    enum class ReturnDecision { WAIT, RESTORE, RECHECK, CANCEL }
+    enum class ReturnStage { FIRST, HANDOFF_RECHECK, VERIFY }
+    enum class ReturnAction { WAIT, APPLY_NOW, VERIFY_NOW, CHECK_ONCE, CANCEL }
+
+    const val HANDOFF_RECHECK_MS = 50L
+    const val VERIFY_AFTER_WRITE_MS = 250L
+
+    fun returnAction(stage: ReturnStage, decision: ReturnDecision): ReturnAction = when (decision) {
+        ReturnDecision.WAIT -> ReturnAction.WAIT
+        ReturnDecision.CANCEL -> ReturnAction.CANCEL
+        ReturnDecision.RESTORE -> if (stage == ReturnStage.VERIFY) ReturnAction.VERIFY_NOW
+            else ReturnAction.APPLY_NOW
+        ReturnDecision.RECHECK -> if (stage == ReturnStage.FIRST) ReturnAction.CHECK_ONCE
+            else ReturnAction.CANCEL
+    }
 
     fun onPanelReturn(
         original: PhoneRotationState,
         panel: String?,
-        interactive: Boolean,
+        displayReady: Boolean,
+        confirmedReturn: Boolean,
         folded: Boolean,
+        sameBoot: Boolean,
         now: Long,
         deadline: Long,
         otherSession: Boolean,
@@ -55,13 +71,19 @@ internal object PhoneRotationPolicy {
         angle: String?,
         forcedAngle: String?
     ): ReturnDecision {
-        if (otherSession || deadline <= now) return ReturnDecision.CANCEL
-        if (!interactive || folded || mustWaitForPanel(original, panel)) return ReturnDecision.WAIT
+        if (otherSession || !sameBoot || deadline <= now) return ReturnDecision.CANCEL
+        // A matching but stale display mode during close is not enough.
+        // Require observed departure or a fresh open-hinge signal, plus a
+        // physically active source display. PowerManager interactivity can
+        // lag the display handoff and is deliberately not a condition.
+        if (!displayReady || !confirmedReturn || folded ||
+            mustWaitForPanel(original, panel)
+        ) return ReturnDecision.WAIT
         // A different lock/angle means the owner or another system policy
         // has chosen something else since Dextop exited. Don't overwrite it.
         val alreadyOriginal = mode == original.accelerometer && angle == original.userRotation
         val stillDextop = mode == "0" && forcedAngle != null && angle == forcedAngle
-        return if (alreadyOriginal || stillDextop) ReturnDecision.RESTORE else ReturnDecision.CANCEL
+        return if (alreadyOriginal || stillDextop) ReturnDecision.RESTORE else ReturnDecision.RECHECK
     }
 
     fun restoreWrites(

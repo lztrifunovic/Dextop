@@ -3,6 +3,7 @@ package moe.n4tsu.dextop
 import android.content.Context
 import android.view.Display
 import android.provider.Settings
+import android.os.SystemClock
 
 /** Restores the default display's exact pre-session rotation policy. */
 internal class PhoneRotationController(
@@ -53,7 +54,8 @@ internal class PhoneRotationController(
 
     fun deferRotation() {
         if (!hasDeferredRotation()) {
-            sessionJournal.deferPhoneRotation(System.currentTimeMillis() + RETURN_TIMEOUT_MS)
+            notePanelDeparture()
+            sessionJournal.deferPhoneRotation(SystemClock.elapsedRealtime() + RETURN_TIMEOUT_MS, currentBoot())
             deferredStatus("waiting for original panel")
         }
     }
@@ -67,6 +69,17 @@ internal class PhoneRotationController(
 
     fun deferredDeadline(): Long = sessionJournal.deferredPhoneRotationDeadline()
 
+    fun notePanelDeparture() {
+        val original = state ?: sessionJournal.phoneRotationState() ?: return
+        if (PhoneRotationPolicy.differentPhysicalPanel(original.sourcePanel, panel())) {
+            sessionJournal.recordPhoneRotationPanelDeparture()
+        }
+    }
+
+    private fun currentBoot(): Int = runCatching {
+        Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+    }.getOrDefault(-1)
+
     private fun deferredStatus(status: String) {
         val original = sessionJournal.phoneRotationState()
         val mode = runCatching { readSetting("system", Settings.System.ACCELEROMETER_ROTATION) }.getOrNull()
@@ -78,21 +91,26 @@ internal class PhoneRotationController(
             .apply()
     }
 
-    fun deferredDecision(interactive: Boolean, folded: Boolean, otherSession: Boolean):
+    fun deferredDecision(openHinge: Boolean, folded: Boolean, otherSession: Boolean):
         PhoneRotationPolicy.ReturnDecision {
         val original = sessionJournal.phoneRotationState() ?: return PhoneRotationPolicy.ReturnDecision.CANCEL
+        notePanelDeparture()
+        val display = defaultDisplay()
+        val boot = currentBoot()
         return PhoneRotationPolicy.onPanelReturn(
-            original, panel(), interactive, folded, System.currentTimeMillis(),
-            sessionJournal.deferredPhoneRotationDeadline(), otherSession,
+            original, panel(display), display?.state == Display.STATE_ON,
+            openHinge || sessionJournal.hasPhoneRotationPanelDeparture(),
+            folded, boot >= 0 && boot == sessionJournal.deferredPhoneRotationBoot(),
+            SystemClock.elapsedRealtime(), sessionJournal.deferredPhoneRotationDeadline(), otherSession,
             readSetting("system", Settings.System.ACCELEROMETER_ROTATION),
             readSetting("system", Settings.System.USER_ROTATION),
             sessionJournal.forcedPhoneRotation()
         )
     }
 
-    fun restoreDeferredRotation(clear: Boolean): Boolean {
+    fun restoreDeferredRotation(clear: Boolean, openHinge: Boolean, folded: Boolean, otherSession: Boolean): Boolean {
         val original = sessionJournal.phoneRotationState() ?: return false
-        if (PhoneRotationPolicy.mustWaitForPanel(original, panel())) return false
+        if (deferredDecision(openHinge, folded, otherSession) != PhoneRotationPolicy.ReturnDecision.RESTORE) return false
         // The cover's lock preference may have changed while closed. Never
         // overwrite the entire posture map on reopen. The current source
         // panel's raw mode and angle are the only settings to restore here.
@@ -114,10 +132,12 @@ internal class PhoneRotationController(
         thaw()
     }
 
-    private fun panel(): String? =
+    private fun defaultDisplay(): Display? =
         context.getSystemService(android.hardware.display.DisplayManager::class.java)
-            .getDisplay(Display.DEFAULT_DISPLAY)?.mode
-            ?.let { "${it.physicalWidth}x${it.physicalHeight}" }
+            .getDisplay(Display.DEFAULT_DISPLAY)
+
+    private fun panel(display: Display? = defaultDisplay()): String? =
+        display?.mode?.let { "${it.physicalWidth}x${it.physicalHeight}" }
 
     private fun userId(): Int = android.os.Process.myUid() / 100000
 
@@ -236,7 +256,7 @@ internal class PhoneRotationController(
     }
 
     companion object {
-        private const val RETURN_TIMEOUT_MS = 600_000L
+        private const val RETURN_TIMEOUT_MS = 86_400_000L
         private const val WINDOW_MANAGER_INTERFACE = "android.view.IWindowManager"
 
         fun restoreRecorded(
