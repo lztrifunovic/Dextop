@@ -43,9 +43,16 @@ jobs:
           sudo chmod 666 /dev/kvm
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64"
-          printf 'no\n' | "$AVDMANAGER" create avd --force --name pr110-smoke --package "system-images;android-35;google_apis;x86_64"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          "$AVDMANAGER" create avd --force --name pr110-smoke --package "system-images;android-35;google_apis;x86_64" --path "$ANDROID_AVD_HOME/pr110-smoke.avd" --device pixel_6 </dev/null
+          "$AVDMANAGER" list avd
+          ls -la "$ANDROID_AVD_HOME"
+          "$ANDROID_HOME/emulator/emulator" -list-avds
+          test -f "$ANDROID_AVD_HOME/pr110-smoke.ini"
           nohup "$ANDROID_HOME/emulator/emulator" -avd pr110-smoke -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 3072 >/tmp/pr110-emulator.log 2>&1 &
-          timeout 180 "$ANDROID_HOME/platform-tools/adb" wait-for-device
+          timeout 180 "$ANDROID_HOME/platform-tools/adb" wait-for-device || { cat /tmp/pr110-emulator.log; exit 1; }
           timeout 240 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done'
           adb shell input keyevent 82
           adb install -r "$TEST_APK"
